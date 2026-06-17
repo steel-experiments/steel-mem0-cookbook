@@ -1,0 +1,8 @@
+# ABOUTME: ignore OS cruft, local secrets, and Node artifacts (for when the example gets built)
+# ABOUTME: keep .env out of git — the proposal references .env.example with real API keys
+.DS_Store
+.env
+.env.*
+!.env.example
+node_modules/
+dist/

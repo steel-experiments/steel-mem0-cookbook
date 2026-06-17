@@ -1,0 +1,198 @@
+---
+title: A shopping agent that remembers your preferences
+description: "A Claude Agent SDK agent that browses live retail pages through Steel and applies durable user preferences — budget, constraints, prior corrections — recalled from mem0 across sessions. Steel scrapes; the SDK runs the loop; mem0 remembers."
+---
+
+<RecipeJsonLd slug="mem0-shopping-agent" title={"A shopping agent that remembers your preferences"} description={"A Claude Agent SDK agent that browses live retail pages through Steel and applies durable user preferences — budget, constraints, prior corrections — recalled from mem0 across sessions. Steel scrapes; the SDK runs the loop; mem0 remembers."} authors={[{"handle":"nibzard","name":"Nikola Balic"}]} datePublished="2026-06-17" dateModified="2026-06-17" sourceUrl="TODO: https://github.com/steel-dev/steel-cookbook/tree/<commit>/examples/mem0-shopping-agent" />
+
+<RecipeMeta href="TODO: https://github.com/steel-dev/steel-cookbook/tree/<commit>/examples/mem0-shopping-agent" path="examples/mem0-shopping-agent" authors={[{"handle":"nibzard","name":"Nikola Balic","avatar":"https://github.com/nibzard.png?size=40"}]} updated="2026-06-17" />
+
+<RecipeQuickstart slug="mem0-shopping-agent" />
+
+A Node agent that helps you research a purchase. You describe what you want; it browses live retail pages through Steel, filters the results against your durable preferences, and remembers what matters across sessions in mem0. The Claude Agent SDK runs the agent loop; Steel is the hands; mem0 is the continuity. Drop any one of the three and the demo gets worse.
+
+This recipe builds on the [`claude-agent-sdk`](/cookbook/claude-agent-sdk) recipe — same `query()` loop, same in-process MCP tool pattern — and adds a memory layer. If you've done that one, the only new idea here is *where* memory hooks in.
+
+```
+examples/mem0-shopping-agent/
+├── package.json        # @anthropic-ai/claude-agent-sdk, mem0ai, steel-sdk, zod
+├── .env.example        # STEEL_API_KEY, MEM0_API_KEY, ANTHROPIC_API_KEY
+└── src/
+    ├── memory.ts       # mem0 client: recall(user_id, query) + remember(user_id, msgs)
+    ├── browse.ts       # Steel scrape exposed as the agent's `browse` tool
+    ├── agent.ts        # recall → query() → remember
+    └── index.ts        # two-session demo against one user_id
+```
+
+`agent.ts` bookends the SDK loop with deterministic memory calls. Before `query()`, it recalls the user's facts from mem0 and folds them into the system prompt. The SDK then owns the middle — the model calls a `browse` tool that fetches URLs through Steel's scrape API. After `query()` returns the final answer, the exchange is stored back to mem0 so the durable facts persist. `index.ts` runs two sessions against the same `user_id`, the second in a fresh process with no chat history — yet the agent still honors "I already own a Baratza grinder, don't recommend machines that bundle one."
+
+## Run it
+
+```bash
+cd examples/mem0-shopping-agent
+npm install
+cp .env.example .env       # fill in STEEL_API_KEY, MEM0_API_KEY, ANTHROPIC_API_KEY
+npm run demo
+```
+
+Get keys at [app.steel.dev/settings/api-keys](https://app.steel.dev/settings/api-keys), [app.mem0.ai](https://app.mem0.ai), and [console.anthropic.com](https://console.anthropic.com/).
+
+A typical run goes:
+
+1. **Session 1** prints the user's request, the model calls `browse` against a retail page through Steel, and answers with a shortlist filtered by the stated constraints.
+2. Session 1's user+assistant exchange is stored to mem0 under `user_id: "niko"`.
+3. **Session 2** starts in a fresh process. It has no chat history. It calls `recall("niko", …)`, gets back the grinder constraint, and refuses to recommend any bundled-grinder machine — without being told again.
+
+```text
+[session 2] recalling memory for user=niko …
+  → "Owns a Baratza grinder; does not want machines with a bundled grinder"
+  → "Budget under $500"
+[session 2] browsing … filtered 8 candidates → 3 (dropped 5 with bundled grinders)
+```
+
+That second session is the whole point: a preference stated once, honored forever, steering real browsing.
+
+## Memory bookends the loop — it is not a tool inside it
+
+This is the structural decision the recipe turns on. The Claude Agent SDK already runs a perfectly good tool loop, so memory does **not** go in as another tool the model might forget to call. Instead it wraps `query()` deterministically:
+
+```ts
+// src/agent.ts
+import { query, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import { recall, remember } from "./memory.js";
+import { browse as browseTool } from "./browse.js";
+
+export async function ask(userId: string, userMessage: string): Promise<string> {
+  // 1. RECALL — before the loop, so memory shapes this turn's browsing
+  const facts = await recall(userId, userMessage);
+  const systemPrompt = `${BASE_PROMPT}\n\nUser memory:\n${facts}`;
+
+  // 2. Steel browse as the only tool, served over an in-process MCP server
+  const steelServer = createSdkMcpServer({
+    name: "steel",
+    version: "1.0.0",
+    tools: [browseTool],
+  });
+
+  // 3. RUN — the SDK owns the model↔tool loop
+  let reply = "";
+  for await (const message of query({
+    prompt: userMessage,
+    options: {
+      model: "claude-opus-4-8",
+      systemPrompt,
+      mcpServers: { steel: steelServer },
+      allowedTools: ["mcp__steel__*"],
+      tools: [],            // drop the Claude Code built-in catalog
+      settingSources: [],   // ignore local .claude/ — same behavior everywhere
+      maxTurns: 20,
+      permissionMode: "bypassPermissions",
+    },
+  })) {
+    if (message.type === "result" && message.subtype === "success") {
+      reply = message.result ?? "";
+    }
+  }
+
+  // 4. REMEMBER — after the loop, so durable facts persist
+  await remember(userId, [
+    { role: "user", content: userMessage },
+    { role: "assistant", content: reply },
+  ]);
+  return reply;
+}
+```
+
+Recalling *after* the answer only helps the next turn. The point of memory is to shape *this* turn's browsing, so retrieval goes first; persistence goes last. If `recall` throws, the agent proceeds with `None.` and still answers — memory is an enhancement, not a dependency.
+
+## The mem0 calls (the bit that trips people up)
+
+Two shapes to get right, both silent-failure if you don't.
+
+**`search()` scopes via `filters`, not bare kwargs.** The user id is a filter, and the result comes back wrapped — the Python client returns `{"results": [...]}`, the JS client returns the list directly. Extract the list before iterating or you'll loop over a single envelope object.
+
+**`add()` takes `user_id` directly and a list of message dicts, not `text=`.** Pass the full user-and-assistant exchange, not the raw user string, so mem0's extraction model pulls durable facts ("owns a Baratza grinder") instead of storing every raw turn.
+
+```ts
+// src/memory.ts
+import MemoryClient from "mem0ai";
+
+const m = new MemoryClient({ apiKey: process.env.MEM0_API_KEY! });
+
+export async function recall(userId: string, query: string): Promise<string> {
+  const hits = await m.search(query, { filters: { user_id: userId }, top_k: 10 });
+  // JS client returns the list; Python wraps it in { results: [...] }.
+  const list = Array.isArray(hits) ? hits : hits.results ?? [];
+  const facts = list.map((x: any) => x.memory as string).filter(Boolean);
+  return facts.length ? facts.map((f) => `- ${f}`).join("\n") : "None.";
+}
+
+export async function remember(
+  userId: string,
+  exchange: { role: string; content: string }[],
+): Promise<void> {
+  await m.add(exchange, { user_id: userId, metadata: { source: "steel-agent" } });
+}
+```
+
+## One tool, no built-ins
+
+`tools: []` drops the entire Claude Code built-in catalog (`Read`, `Edit`, `Bash`, `WebFetch`, …) so the agent can only act through `browse`. `settingSources: []` stops the SDK from loading `.claude/` from the working directory or home, so the recipe behaves identically on every machine. Both are straight from the [`claude-agent-sdk`](/cookbook/claude-agent-sdk) recipe.
+
+`browse` is a single Steel scrape call, exposed as an MCP tool the model reaches by name:
+
+```ts
+// src/browse.ts
+import { tool } from "@anthropic-ai/claude-agent-sdk";
+import { z } from "zod";
+import SteelSDK from "steel-sdk";
+
+const client = new SteelSDK({ steelApiKey: process.env.STEEL_API_KEY! });
+
+export const browse = tool(
+  "browse",
+  "Fetch a URL as markdown through a Steel cloud browser. Use for live retail/product pages.",
+  { url: z.string().describe("Absolute URL to fetch") },
+  async ({ url }) => {
+    const res = await client.scrape.create({
+      url,
+      format: ["markdown"],
+      waitFor: 5000, // client-side hydration; without this the product grid is empty
+    });
+    return { content: [{ type: "text", text: (res as any).data?.markdown ?? "" }] };
+  },
+);
+```
+
+Retail pages ship a stub on the first response and hydrate prices and product grids client-side. Without `waitFor`, the scrape grabs the stub, finds no products, and the model has nothing to filter — the same hydration lesson as the [price-watch recipe](/cookbook/convex-price-watch).
+
+`remember` stores the agent's final answer in the exchange, not the raw page markdown. The answer already reflects what Steel saw and what the model filtered against memory, so mem0's extractor has something worth keeping rather than a firehose of product HTML.
+
+## Make it yours
+
+- **Go fully agentic with mem0 over MCP.** Instead of the deterministic `recall`/`remember` bookends, expose mem0's [MCP server](https://docs.mem0.ai/platform/mem0-mcp) (save/search/update as tools) in `mcpServers` and let the model decide when to remember. More flexible, less deterministic — pick this when you want the agent to recall mid-conversation for follow-ups; keep the bookends when "recall shapes this turn" must be guaranteed.
+- **Plug in real auth.** `user_id` is a single string. Replace the hardcoded `"niko"` in `index.ts` with the id from Clerk, WorkOS, or your auth provider and the agent becomes multi-tenant against real users.
+- **Handle login walls.** Compose with the [`credentials`](/cookbook/credentials) recipe to log in to a real retail account before scraping, and [`profiles`](/cookbook/profiles) to keep cookies across sessions — durable identity state pairs naturally with mem0's user memory.
+- **Drive interactive sites.** Swap the single `browse` scrape for the [`claude-agent-sdk`](/cookbook/claude-agent-sdk) recipe's session toolset (`openSession` / `navigate` / `snapshot` / `extract`) when pages need clicks or scroll. Everything else stays the same.
+- **Scope per agent.** Pass `agent_id: "shopping"` on `recall`/`remember` so this agent's memories don't bleed into others sharing the same `user_id`.
+- **Cheaper model.** Drop to `model: "claude-sonnet-4-6"` for cost; raise `maxTurns` if it needs more browsing.
+
+## What does not go in mem0
+
+Use mem0 for **user and workflow memory** — preferences, corrections, constraints, procedural quirks. Do **not** store verified research claims or cited findings there: mem0's fact extraction flattens away the citations and verification status that are the whole point of a research agent. For that, keep the structured result in your own store and let mem0 hold the user-facing memory around it.
+
+## Related
+
+- [Anthropic Agent SDK docs](https://platform.claude.com/docs/en/agent-sdk/overview)
+- [mem0 docs](https://docs.mem0.ai) · [mem0 MCP server](https://docs.mem0.ai/platform/mem0-mcp) · [mem0 JS SDK (`mem0ai`)](https://www.npmjs.com/package/mem0ai)
+- [`steel-sdk` (Node)](https://www.npmjs.com/package/steel-sdk)
+- [Sibling recipe: claude-agent-sdk](/cookbook/claude-agent-sdk) (same loop, no memory layer)
+
+## Related recipes
+
+<RecipeGrid>
+<RecipeCard slug="claude-agent-sdk" title={"Build a browser agent with the Claude Agent SDK"} description={"Use Steel with the Claude Agent SDK (TypeScript) to build a tool-using browser agent on Anthropic's first-party agent loop."} topics={['Agents']} date="2026-04-29" />
+<RecipeCard slug="convex-chat-with-page" title={"Chat with any webpage on Convex"} description={"Convex app that streams an AI agent's answer about any URL. The agent runs server-side with one Steel-backed scrape tool and pages through long articles via a chunked cache."} topics={['Agents', 'Convex']} date="2026-05-04" />
+<RecipeCard slug="profiles" title={"Persist authenticated sessions with Profiles"} description={"Maintain authenticated sessions across Steel browser instances using profiles."} topics={['Steel APIs', 'Authentication']} date="2025-10-13" />
+</RecipeGrid>
